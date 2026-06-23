@@ -1,0 +1,384 @@
+!pip install pyrogram tgcrypto tqdm -q
+
+import os
+import re
+import json
+import asyncio
+import logging
+from pyrogram import Client
+from pyrogram.errors import FloodWait, ChatForwardsRestricted, MediaEmpty
+from tqdm.auto import tqdm
+
+logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
+logging.getLogger("pyrogram.connection.connection").setLevel(logging.ERROR)
+
+API_ID = 1234567
+API_HASH = "your_api_hash_here"
+PHONE = "+8801XXXXXXXXX"
+
+SOURCE_CHANNELS = [
+    "source_channel_username",
+    # -1001234567890,
+]
+
+TARGET_CHANNEL = "your_target_channel"
+
+LIMIT = 0
+DOWNLOAD_ORDER = "newest"   # "newest" / "oldest"
+PARALLEL_WORKERS = 3
+MAX_TRANSMISSIONS = 4
+
+SAVE_DIR = "/content/downloads"
+PROGRESS_DIR = "/content/progress"
+
+CAPTION_LIMIT = 1000
+TEXT_LIMIT = 4096
+
+os.makedirs(SAVE_DIR, exist_ok=True)
+os.makedirs(PROGRESS_DIR, exist_ok=True)
+
+
+def sanitize(name, fallback="file", maxlen=120):
+    name = re.sub(r'[\\/*?:"<>|\r\n]+', "_", str(name or "")).strip()
+    name = re.sub(r"\s+", " ", name)
+    return name[:maxlen] if name else fallback
+
+
+def progress_path(ch_id):
+    safe = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(ch_id))
+    return os.path.join(PROGRESS_DIR, f"{safe}_progress.json")
+
+
+def load_progress(path):
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"done_ids": []}
+
+
+def save_progress(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def split_text(text, max_len=TEXT_LIMIT):
+    text = (text or "").strip()
+    if not text:
+        return []
+
+    parts = []
+    while len(text) > max_len:
+        cut = text.rfind("\n", 0, max_len)
+        if cut == -1:
+            cut = text.rfind(" ", 0, max_len)
+        if cut == -1:
+            cut = max_len
+        parts.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        parts.append(text)
+    return parts
+
+
+def safe_caption_and_extra(msg):
+    raw = (msg.caption or msg.text or "").strip()
+    if not raw:
+        return None, []
+
+    if len(raw) <= CAPTION_LIMIT:
+        return raw, []
+
+    caption = raw[:CAPTION_LIMIT].rstrip()
+    extra_text = raw[CAPTION_LIMIT:].strip()
+    extra_parts = split_text(extra_text, TEXT_LIMIT)
+    return caption, extra_parts
+
+
+def get_filename(msg):
+    if msg.document and getattr(msg.document, "file_name", None):
+        base, ext = os.path.splitext(msg.document.file_name)
+        return sanitize(base or f"document_{msg.id}") + (ext or ".bin")
+
+    if msg.video:
+        return sanitize(msg.caption or f"video_{msg.id}") + ".mp4"
+
+    if msg.photo:
+        return sanitize(msg.caption or f"photo_{msg.id}") + ".jpg"
+
+    if msg.audio:
+        ext = os.path.splitext(getattr(msg.audio, "file_name", "") or "")[1] or ".mp3"
+        title = getattr(msg.audio, "title", None) or msg.caption or f"audio_{msg.id}"
+        return sanitize(title) + ext
+
+    if msg.voice:
+        return f"voice_{msg.id}.ogg"
+
+    if msg.animation:
+        ext = os.path.splitext(getattr(msg.animation, "file_name", "") or "")[1] or ".mp4"
+        return sanitize(msg.caption or f"animation_{msg.id}") + ext
+
+    if msg.video_note:
+        return f"video_note_{msg.id}.mp4"
+
+    if msg.sticker:
+        ext = ".webp"
+        if getattr(msg.sticker, "is_video", False):
+            ext = ".webm"
+        elif getattr(msg.sticker, "is_animated", False):
+            ext = ".tgs"
+        return f"sticker_{msg.id}{ext}"
+
+    return f"file_{msg.id}.bin"
+
+
+def has_media(msg):
+    return any([
+        msg.photo, msg.video, msg.audio, msg.voice, msg.document,
+        msg.animation, msg.sticker, msg.video_note
+    ])
+
+
+async def send_extra_texts(app, chat_id, extra_parts):
+    for part in extra_parts:
+        while True:
+            try:
+                await app.send_message(chat_id, part, disable_web_page_preview=True)
+                break
+            except FloodWait as e:
+                print(f"⏳ extra text FloodWait {e.value}s")
+                await asyncio.sleep(e.value)
+
+
+async def try_copy_message(app, msg, target_channel):
+    while True:
+        try:
+            await app.copy_message(
+                chat_id=target_channel,
+                from_chat_id=msg.chat.id,
+                message_id=msg.id
+            )
+            return True
+        except FloodWait as e:
+            print(f"⏳ copy FloodWait {e.value}s")
+            await asyncio.sleep(e.value)
+        except (ChatForwardsRestricted, MediaEmpty):
+            return False
+        except Exception as e:
+            print(f"⚠️ copy failed [{msg.id}]: {e}")
+            return False
+
+
+async def download_with_progress(app, msg, local_path):
+    pbar = tqdm(total=100, unit="%", ncols=72, desc=f"⬇ {os.path.basename(local_path)[:24]}")
+
+    async def progress(current, total):
+        if total:
+            pbar.n = int(current * 100 / total)
+            pbar.refresh()
+        if current == total:
+            pbar.close()
+
+    while True:
+        try:
+            await app.download_media(msg, file_name=local_path, progress=progress)
+            break
+        except FloodWait as e:
+            pbar.clear()
+            print(f"⏳ download FloodWait {e.value}s")
+            await asyncio.sleep(e.value)
+
+
+async def upload_with_progress(app, send_coro_factory, label):
+    pbar = tqdm(total=100, unit="%", ncols=72, desc=f"⬆ {label[:24]}")
+
+    async def progress(current, total):
+        if total:
+            pbar.n = int(current * 100 / total)
+            pbar.refresh()
+        if current == total:
+            pbar.close()
+
+    while True:
+        try:
+            sent = await send_coro_factory(progress)
+            return sent
+        except FloodWait as e:
+            pbar.clear()
+            print(f"⏳ upload FloodWait {e.value}s")
+            await asyncio.sleep(e.value)
+
+
+async def fallback_send_text(app, msg, target_channel):
+    raw = (msg.text or msg.caption or "").strip()
+    if not raw:
+        return True
+
+    parts = split_text(raw, TEXT_LIMIT)
+    for part in parts:
+        while True:
+            try:
+                await app.send_message(target_channel, part, disable_web_page_preview=True)
+                break
+            except FloodWait as e:
+                print(f"⏳ text FloodWait {e.value}s")
+                await asyncio.sleep(e.value)
+            except Exception as e:
+                print(f"⚠️ text send failed [{msg.id}]: {e}")
+                return False
+    return True
+
+
+async def fallback_download_upload(app, msg, target_channel):
+    if not has_media(msg):
+        return await fallback_send_text(app, msg, target_channel)
+
+    filename = get_filename(msg)
+    local_path = os.path.join(SAVE_DIR, f"{msg.id}_{filename}")
+    caption, extra_parts = safe_caption_and_extra(msg)
+
+    await download_with_progress(app, msg, local_path)
+
+    async def sender(progress):
+        if msg.photo:
+            return await app.send_photo(target_channel, local_path, caption=caption, progress=progress)
+        elif msg.video:
+            return await app.send_video(target_channel, local_path, caption=caption, progress=progress, supports_streaming=True)
+        elif msg.audio:
+            return await app.send_audio(target_channel, local_path, caption=caption, progress=progress)
+        elif msg.voice:
+            return await app.send_voice(target_channel, local_path, caption=caption, progress=progress)
+        elif msg.document:
+            return await app.send_document(target_channel, local_path, caption=caption, progress=progress)
+        elif msg.animation:
+            return await app.send_animation(target_channel, local_path, caption=caption, progress=progress)
+        elif msg.sticker:
+            return await app.send_sticker(target_channel, local_path)
+        elif msg.video_note:
+            return await app.send_video_note(target_channel, local_path, progress=progress)
+        else:
+            raise ValueError("Unsupported media type")
+
+    try:
+        sent_msg = await upload_with_progress(app, sender, filename)
+        if extra_parts:
+            await send_extra_texts(app, target_channel, extra_parts)
+        return True
+    finally:
+        if os.path.exists(local_path):
+            try:
+                os.remove(local_path)
+            except:
+                pass
+
+
+async def handle_message(app, msg, target_channel, prog_path, prog_data, semaphore, lock, stats, idx, total_count):
+    async with lock:
+        if msg.id in prog_data["done_ids"]:
+            stats["skipped"] += 1
+            return
+
+    async with semaphore:
+        label = msg.caption or msg.text or f"msg_{msg.id}"
+        print(f"\n[{idx}/{total_count}] ID:{msg.id} — {label[:50]}")
+
+        copied = await try_copy_message(app, msg, target_channel)
+
+        if copied:
+            print(f"✅ copied [{msg.id}]")
+            stats["copied"] += 1
+        else:
+            ok = await fallback_download_upload(app, msg, target_channel)
+            if ok:
+                print(f"✅ uploaded [{msg.id}]")
+                stats["uploaded"] += 1
+            else:
+                print(f"⚠️ failed [{msg.id}]")
+                stats["failed"] += 1
+                return
+
+        async with lock:
+            prog_data["done_ids"].append(msg.id)
+            save_progress(prog_path, prog_data)
+
+
+async def process_channel(app, channel, target_channel, semaphore, lock, stats):
+    try:
+        chat = await app.get_chat(channel)
+        ch_title = sanitize(chat.title or str(channel), maxlen=60)
+    except:
+        ch_title = sanitize(str(channel), maxlen=60)
+
+    print(f"\n{'━'*56}")
+    print(f"📡 Source : {ch_title}")
+    print(f"📤 Target : {target_channel}")
+    print(f"{'━'*56}")
+
+    prog_path = progress_path(ch_title)
+    prog_data = load_progress(prog_path)
+
+    print("⏳ collecting messages...")
+    all_msgs = []
+    count = 0
+
+    async for msg in app.get_chat_history(channel):
+        count += 1
+        if LIMIT > 0 and count > LIMIT:
+            break
+        all_msgs.append(msg)
+
+    if not all_msgs:
+        print("ℹ️ no messages found")
+        return
+
+    if DOWNLOAD_ORDER == "newest":
+        all_msgs.sort(key=lambda m: m.id, reverse=True)
+    else:
+        all_msgs.sort(key=lambda m: m.id)
+
+    total_count = len(all_msgs)
+    print(f"📦 total collected: {total_count}")
+
+    tasks = [
+        handle_message(
+            app, msg, target_channel, prog_path, prog_data,
+            semaphore, lock, stats, i + 1, total_count
+        )
+        for i, msg in enumerate(all_msgs)
+    ]
+    await asyncio.gather(*tasks)
+
+
+async def main():
+    semaphore = asyncio.Semaphore(PARALLEL_WORKERS)
+    lock = asyncio.Lock()
+    stats = {"copied": 0, "uploaded": 0, "skipped": 0, "failed": 0}
+
+    async with Client(
+        "tg_session",
+        api_id=API_ID,
+        api_hash=API_HASH,
+        phone_number=PHONE,
+        workers=MAX_TRANSMISSIONS,
+        max_concurrent_transmissions=MAX_TRANSMISSIONS
+    ) as app:
+
+        print("✅ Login successful")
+        print(f"📡 Total source channels: {len(SOURCE_CHANNELS)}")
+
+        for channel in SOURCE_CHANNELS:
+            await process_channel(app, channel, TARGET_CHANNEL, semaphore, lock, stats)
+
+    total_done = stats["copied"] + stats["uploaded"]
+    print(f"""
+╔══════════════════════════════════════════════╗
+║ All channel processing completed 🎉         ║
+╠══════════════════════════════════════════════╣
+║ Server-side copied : {stats['copied']:<23}║
+║ Download+Upload    : {stats['uploaded']:<23}║
+║ Skipped            : {stats['skipped']:<23}║
+║ Failed             : {stats['failed']:<23}║
+║ Total done         : {total_done:<23}║
+╚══════════════════════════════════════════════╝
+""")
+
+await main()
